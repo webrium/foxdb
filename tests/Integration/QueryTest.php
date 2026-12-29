@@ -409,4 +409,45 @@ class QueryTest extends IntegrationTestCase
 
         $this->assertSame('Alice', $row->name);
     }
+
+    // -----------------------------------------------------------------------
+    // Subqueries with their own values
+    // -----------------------------------------------------------------------
+
+    private function buyers(): \Foxdb\Query\Builder
+    {
+        return DB::table('orders')->select('user_id')->where('status', 'paid');
+    }
+
+    private function seedBuyers(): void
+    {
+        $this->seedUsers();
+        // Bob has paid, Carol has not.
+        DB::table('orders')->insert(['user_id' => $this->table()->where('name', 'Bob')->value('id'), 'total' => 10, 'status' => 'paid']);
+        DB::table('orders')->insert(['user_id' => $this->table()->where('name', 'Carol')->value('id'), 'total' => 20, 'status' => 'pending']);
+    }
+
+    public function test_where_before_subquery_finds_the_right_rows(): void
+    {
+        $this->seedBuyers();
+
+        $this->assertSame(['Bob'], $this->table()->where('role', 'user')->whereIn('id', $this->buyers())->pluck('name'));
+        $this->assertSame(['Carol'], $this->table()->where('role', 'user')->whereNotIn('id', $this->buyers())->pluck('name'));
+    }
+
+    public function test_delete_with_where_before_subquery_removes_the_right_rows(): void
+    {
+        $this->seedBuyers();
+
+        $this->assertSame(1, $this->table()->where('role', 'user')->whereNotIn('id', $this->buyers())->delete());
+        $this->assertSame(['Alice', 'Bob', 'Dave'], $this->table()->orderBy('id')->pluck('name'));
+    }
+
+    public function test_update_with_subquery_changes_the_right_rows(): void
+    {
+        $this->seedBuyers();
+
+        $this->assertSame(1, $this->table()->where('role', 'user')->whereIn('id', $this->buyers())->update(['role' => 'buyer']));
+        $this->assertSame(['Bob'], $this->table()->where('role', 'buyer')->pluck('name'));
+    }
 }

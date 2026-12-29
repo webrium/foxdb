@@ -420,4 +420,115 @@ class BuilderTest extends TestCase
 
         $this->assertSame('SELECT COUNT(*) FROM `users`', $countSql);
     }
+
+    // -----------------------------------------------------------------------
+    // Subqueries — bindings must follow the order of the placeholders
+    // -----------------------------------------------------------------------
+
+    private function blockedIds(): Builder
+    {
+        return $this->builder()->table('blocks')->select('user_id')->where('reason', 'spam');
+    }
+
+    public function test_where_before_where_not_in_subquery_keeps_binding_order(): void
+    {
+        $b = $this->builder()->where('role', 'admin')->whereNotIn('id', $this->blockedIds());
+
+        $this->assertSql(
+            'SELECT * FROM `users` WHERE `role` = ? AND `id` NOT IN (SELECT `user_id` FROM `blocks` WHERE `reason` = ?)',
+            $b,
+        );
+        $this->assertSame(['admin', 'spam'], $b->getBindings());
+    }
+
+    public function test_where_before_where_in_subquery_keeps_binding_order(): void
+    {
+        $b = $this->builder()->where('role', 'admin')->whereIn('id', $this->blockedIds());
+
+        $this->assertSame(['admin', 'spam'], $b->getBindings());
+    }
+
+    public function test_where_before_where_exists_keeps_binding_order(): void
+    {
+        $b = $this->builder()->where('role', 'admin')->whereExists($this->blockedIds());
+
+        $this->assertSame(['admin', 'spam'], $b->getBindings());
+    }
+
+    public function test_subquery_before_where_keeps_binding_order(): void
+    {
+        $b = $this->builder()->whereNotIn('id', $this->blockedIds())->where('role', 'admin');
+
+        $this->assertSame(['spam', 'admin'], $b->getBindings());
+    }
+
+    public function test_where_between_two_subqueries_keeps_binding_order(): void
+    {
+        $b = $this->builder()
+            ->whereIn('id', $this->blockedIds())
+            ->where('role', 'admin')
+            ->whereNotExists($this->blockedIds()->where('level', 3));
+
+        $this->assertSame(['spam', 'admin', 'spam', 3], $b->getBindings());
+    }
+
+    public function test_subquery_inside_nested_where_keeps_its_bindings(): void
+    {
+        $b = $this->builder()
+            ->where('role', 'admin')
+            ->where(function (Builder $q) {
+                $q->where('age', '>', 18)->orWhereNull('age')->whereNotIn('id', $this->blockedIds());
+            });
+
+        $this->assertSame(3, substr_count($b->toSql(), '?'));
+        $this->assertSame(['admin', 18, 'spam'], $b->getBindings());
+    }
+
+    public function test_update_with_subquery_sends_all_bindings_in_order(): void
+    {
+        $conn = $this->createMock(\Foxdb\Contracts\ConnectionInterface::class);
+        $conn->expects($this->once())->method('update')
+            ->with($this->anything(), ['guest', 'admin', 'spam'])
+            ->willReturn(1);
+
+        (new Builder($conn, new MySqlGrammar()))->table('users')
+            ->where('role', 'admin')
+            ->whereIn('id', $this->blockedIds())
+            ->update(['role' => 'guest']);
+    }
+
+    public function test_delete_with_subquery_sends_bindings_in_order(): void
+    {
+        $conn = $this->createMock(\Foxdb\Contracts\ConnectionInterface::class);
+        $conn->expects($this->once())->method('delete')
+            ->with($this->anything(), ['admin', 'spam'])
+            ->willReturn(1);
+
+        (new Builder($conn, new MySqlGrammar()))->table('users')
+            ->where('role', 'admin')
+            ->whereIn('id', $this->blockedIds())
+            ->delete();
+    }
+
+    public function test_join_sub_with_value_in_on_keeps_binding_order(): void
+    {
+        $b = $this->builder()
+            ->joinSub($this->blockedIds(), 'b', function (\Foxdb\Query\JoinClause $join) {
+                $join->on('b.user_id', '=', 'users.id')->where('b.level', 3);
+            })
+            ->where('role', 'admin');
+
+        $this->assertSame(['spam', 3, 'admin'], $b->getBindings());
+    }
+
+    public function test_from_sub_before_join_with_value_keeps_binding_order(): void
+    {
+        $b = $this->builder()
+            ->fromSub($this->blockedIds(), 'b')
+            ->join('users', function (\Foxdb\Query\JoinClause $join) {
+                $join->on('b.user_id', '=', 'users.id')->where('users.role', 'admin');
+            });
+
+        $this->assertSame(['spam', 'admin'], $b->getBindings());
+    }
 }

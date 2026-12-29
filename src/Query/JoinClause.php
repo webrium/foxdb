@@ -51,8 +51,9 @@ class JoinClause
     /**
      * @param string $type   JOIN type: INNER | LEFT | RIGHT | CROSS
      * @param string $table  The table name (with optional alias)
+     * @param array<int, mixed> $tableBindings  Bindings of a subquery used as the table
      */
-    public function __construct(string $type, string $table)
+    public function __construct(string $type, string $table, protected array $tableBindings = [])
     {
         $this->type  = strtoupper($type);
         $this->table = $table;
@@ -326,7 +327,7 @@ class JoinClause
      */
     public function getBindings(): array
     {
-        $bindings = [];
+        $bindings = $this->tableBindings;
 
         foreach ($this->clauses as $clause) {
             if ($clause['source'] !== 'where') {
