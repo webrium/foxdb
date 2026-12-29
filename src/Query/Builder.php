@@ -69,12 +69,14 @@ class Builder
     protected string $primaryKey = 'id';
 
     /**
-     * Extra bindings from subqueries (whereIn, joinSub, fromSub).
-     * These are prepended to WHERE bindings in the correct order.
+     * Bindings of the subquery used as the table (fromSub).
+     *
+     * Subqueries in JOIN and WHERE keep their bindings in their own clause, so
+     * they always stay in the order of the placeholders.
      *
      * @var array<int, mixed>
      */
-    protected array $subBindings = [];
+    protected array $fromBindings = [];
 
     /**
      * Optional callback to hydrate each row into a model instance.
@@ -176,7 +178,7 @@ class Builder
     public function fromSub(Builder $query, string $alias): static
     {
         $this->table = '(' . $query->toSql() . ') AS ' . $this->grammar->wrapTable($alias);
-        $this->mergeBindingsFrom($query);
+        $this->fromBindings = $query->getBindings();
 
         return $this;
     }
@@ -322,13 +324,12 @@ class Builder
     ): static {
         if ($values instanceof Builder) {
             $this->wheres[] = [
-                'type'    => $not ? 'notInSub' : 'inSub',
-                'column'  => $column,
-                'sql'     => $values->toSql(),
-                'builder' => $values,
-                'boolean' => $boolean,
+                'type'     => $not ? 'notInSub' : 'inSub',
+                'column'   => $column,
+                'sql'      => $values->toSql(),
+                'bindings' => $values->getBindings(),
+                'boolean'  => $boolean,
             ];
-            $this->mergeBindingsFrom($values);
             return $this;
         }
 
@@ -522,8 +523,8 @@ class Builder
                 'wheres'  => $nested->wheres,
                 'boolean' => $boolean,
             ];
-            // Do NOT call mergeBindingsFrom here — extractWhereBindings()
-            // recursively walks nested wheres and collects their bindings.
+            // extractWhereBindings() recursively walks nested wheres and
+            // collects their bindings.
         }
 
         return $this;
@@ -547,12 +548,11 @@ class Builder
         }
 
         $this->wheres[] = [
-            'type'    => $not ? 'notExists' : 'exists',
-            'sql'     => $sub->toSql(),
-            'boolean' => $boolean,
+            'type'     => $not ? 'notExists' : 'exists',
+            'sql'      => $sub->toSql(),
+            'bindings' => $sub->getBindings(),
+            'boolean'  => $boolean,
         ];
-
-        $this->mergeBindingsFrom($sub);
 
         return $this;
     }
@@ -886,9 +886,8 @@ class Builder
         string $type = 'INNER',
     ): static {
         $table = '(' . $query->toSql() . ') AS ' . $this->grammar->wrapTable($alias);
-        $this->mergeBindingsFrom($query);
 
-        return $this->addJoin($type, $table, $firstOrCallback, $operator, $second);
+        return $this->addJoin($type, $table, $firstOrCallback, $operator, $second, $query->getBindings());
     }
 
     /**
@@ -940,8 +939,9 @@ class Builder
         string|\Closure $firstOrCallback,
         ?string $operator,
         ?string $second,
+        array $tableBindings = [],
     ): static {
-        $join = new JoinClause($type, $table);
+        $join = new JoinClause($type, $table, $tableBindings);
 
         // Only a Closure is the advanced callback form. A plain string is the
         // first join column — is_callable() would wrongly match column names
@@ -1611,17 +1611,17 @@ class Builder
             }
         }
 
-        // JOIN WHERE bindings
+        // FROM subquery bindings
+        array_push($bindings, ...$this->fromBindings);
+
+        // JOIN bindings: the subquery first, then its ON conditions
         foreach ($this->joins as $join) {
             if ($join instanceof JoinClause) {
                 array_push($bindings, ...$join->getBindings());
             }
         }
 
-        // Subquery bindings (from whereIn(Builder), joinSub, fromSub) — injected before WHERE
-        array_push($bindings, ...$this->subBindings);
-
-        // WHERE bindings
+        // WHERE bindings, with those of subqueries in place
         array_push($bindings, ...$this->getWhereBindings());
 
         // HAVING bindings
@@ -1691,22 +1691,6 @@ class Builder
     // -----------------------------------------------------------------------
 
     /**
-     * Merge another Builder's extra bindings (subquery, raw) into this one.
-     * Used for subquery WHERE/FROM to propagate their bindings up.
-     *
-     * @param  Builder $query
-     * @return static
-     */
-    public function mergeBindingsFrom(Builder $query): static
-    {
-        // Collect all bindings from the subquery and store them separately.
-        // They are injected into getBindings() at the right position.
-        array_push($this->subBindings, ...$query->getBindings());
-
-        return $this;
-    }
-
-    /**
      * Collect all binding values from the WHERE clause array.
      *
      * @return array<int, mixed>
@@ -1734,12 +1718,14 @@ class Builder
                 'in', 'notIn'  => array_push($bindings, ...$where['values']),
                 'between',
                 'notBetween'   => array_push($bindings, $where['min'], $where['max']),
-                'raw'          => array_push($bindings, ...($where['bindings'] ?? [])),
+                'raw',
+                'inSub', 'notInSub',
+                'exists', 'notExists' => array_push($bindings, ...($where['bindings'] ?? [])),
                 'nested'       => array_push($bindings, ...$this->extractWhereBindings($where['wheres'])),
                 'date', 'time',
                 'day', 'month',
                 'year'         => $bindings[] = $where['value'],
-                default        => null, // null, notNull, column, exists, notExists — no bindings
+                default        => null, // null, notNull, column — no bindings
             };
         }
 
